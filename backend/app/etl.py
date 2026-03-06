@@ -9,6 +9,7 @@ Both require HTTP Basic Auth (email + password from settings).
 
 from datetime import datetime
 
+import httpx
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.settings import settings
@@ -22,7 +23,6 @@ from app.settings import settings
 async def fetch_items() -> list[dict]:
     """Fetch the lab/task catalog from the autochecker API.
 
-    TODO: Implement this function.
     - Use httpx.AsyncClient to GET {settings.autochecker_api_url}/api/items
     - Pass HTTP Basic Auth using settings.autochecker_email and
       settings.autochecker_password
@@ -31,13 +31,18 @@ async def fetch_items() -> list[dict]:
     - Return the parsed list of dicts
     - Raise an exception if the response status is not 200
     """
-    raise NotImplementedError
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"{settings.autochecker_api_url}/api/items",
+            auth=(settings.autochecker_email, settings.autochecker_password),
+        )
+        response.raise_for_status()
+        return response.json()
 
 
 async def fetch_logs(since: datetime | None = None) -> list[dict]:
     """Fetch check results from the autochecker API.
 
-    TODO: Implement this function.
     - Use httpx.AsyncClient to GET {settings.autochecker_api_url}/api/logs
     - Pass HTTP Basic Auth using settings.autochecker_email and
       settings.autochecker_password
@@ -50,7 +55,33 @@ async def fetch_logs(since: datetime | None = None) -> list[dict]:
       - Use the submitted_at of the last log as the new "since" value
     - Return the combined list of all log dicts from all pages
     """
-    raise NotImplementedError
+    all_logs: list[dict] = []
+    current_since = since
+
+    async with httpx.AsyncClient() as client:
+        while True:
+            params = {"limit": 500}
+            if current_since is not None:
+                params["since"] = current_since.isoformat()
+
+            response = await client.get(
+                f"{settings.autochecker_api_url}/api/logs",
+                auth=(settings.autochecker_email, settings.autochecker_password),
+                params=params,
+            )
+            response.raise_for_status()
+            data = response.json()
+
+            logs = data["logs"]
+            all_logs.extend(logs)
+
+            if not data.get("has_more", False):
+                break
+
+            # Use the submitted_at of the last log as the new "since" value
+            current_since = datetime.fromisoformat(logs[-1]["submitted_at"])
+
+    return all_logs
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +92,6 @@ async def fetch_logs(since: datetime | None = None) -> list[dict]:
 async def load_items(items: list[dict], session: AsyncSession) -> int:
     """Load items (labs and tasks) into the database.
 
-    TODO: Implement this function.
     - Import ItemRecord from app.models.item
     - Process labs first (items where type="lab"):
       - For each lab, check if an item with type="lab" and matching title
@@ -79,7 +109,70 @@ async def load_items(items: list[dict], session: AsyncSession) -> int:
     - Commit after all inserts
     - Return the number of newly created items
     """
-    raise NotImplementedError
+    from sqlmodel import select
+    from app.models.item import ItemRecord
+
+    new_count = 0
+    lab_id_map: dict[str, ItemRecord] = {}
+
+    # Process labs first (items where type="lab")
+    for item in items:
+        if item["type"] != "lab":
+            continue
+
+        # Check if lab already exists
+        existing = await session.exec(
+            select(ItemRecord).where(
+                ItemRecord.type == "lab",
+                ItemRecord.title == item["title"],
+            )
+        )
+        lab_record = existing.first()
+
+        if lab_record is None:
+            # Create new lab record
+            lab_record = ItemRecord(type="lab", title=item["title"])
+            session.add(lab_record)
+            new_count += 1
+
+        # Map the lab's short ID to the record
+        lab_id_map[item["lab"]] = lab_record
+
+    # Process tasks (items where type="task")
+    for item in items:
+        if item["type"] != "task":
+            continue
+
+        # Find the parent lab using the lab short ID
+        parent_lab = lab_id_map.get(item["lab"])
+        if parent_lab is None:
+            # Skip task if parent lab not found (shouldn't happen if data is consistent)
+            continue
+
+        # Check if task already exists
+        existing = await session.exec(
+            select(ItemRecord).where(
+                ItemRecord.type == "task",
+                ItemRecord.title == item["title"],
+                ItemRecord.parent_id == parent_lab.id,
+            )
+        )
+        task_record = existing.first()
+
+        if task_record is None:
+            # Create new task record
+            task_record = ItemRecord(
+                type="task",
+                title=item["title"],
+                parent_id=parent_lab.id,
+            )
+            session.add(task_record)
+            new_count += 1
+
+    # Commit all inserts
+    await session.commit()
+
+    return new_count
 
 
 async def load_logs(
@@ -93,7 +186,6 @@ async def load_logs(
             short IDs (e.g. "lab-01", "setup") to item titles stored in the DB.
         session: Database session.
 
-    TODO: Implement this function.
     - Import Learner from app.models.learner
     - Import InteractionLog from app.models.interaction
     - Import ItemRecord from app.models.item
@@ -121,7 +213,85 @@ async def load_logs(
     - Commit after all inserts
     - Return the number of newly created interactions
     """
-    raise NotImplementedError
+    from datetime import datetime
+
+    from sqlmodel import select
+
+    from app.models.interaction import InteractionLog
+    from app.models.item import ItemRecord
+    from app.models.learner import Learner
+
+    # Build lookup from (lab_short_id, task_short_id) to item title
+    title_lookup: dict[tuple[str, str | None], str] = {}
+    for item in items_catalog:
+        if item["type"] == "lab":
+            # For labs, key is (lab, None)
+            title_lookup[(item["lab"], None)] = item["title"]
+        elif item["type"] == "task":
+            # For tasks, key is (lab, task)
+            title_lookup[(item["lab"], item["task"])] = item["title"]
+
+    new_count = 0
+
+    for log in logs:
+        # Step 1: Find or create Learner
+        learner = await session.exec(
+            select(Learner).where(Learner.external_id == log["student_id"])
+        )
+        learner_record = learner.first()
+
+        if learner_record is None:
+            learner_record = Learner(
+                external_id=log["student_id"],
+                student_group=log.get("group", ""),
+            )
+            session.add(learner_record)
+
+        # Step 2: Find the matching item in the database
+        task_key = log["task"] if log.get("task") else None
+        item_title = title_lookup.get((log["lab"], task_key))
+
+        if item_title is None:
+            # Skip this log if no matching item is found
+            continue
+
+        item = await session.exec(
+            select(ItemRecord).where(ItemRecord.title == item_title)
+        )
+        item_record = item.first()
+
+        if item_record is None:
+            # Skip this log if no matching item is found
+            continue
+
+        # Step 3: Check if InteractionLog with this external_id already exists
+        existing = await session.exec(
+            select(InteractionLog).where(
+                InteractionLog.external_id == log["id"]
+            )
+        )
+        if existing.first() is not None:
+            # Skip if already exists (idempotent upsert)
+            continue
+
+        # Step 4: Create InteractionLog
+        interaction = InteractionLog(
+            external_id=log["id"],
+            learner_id=learner_record.id,
+            item_id=item_record.id,
+            kind="attempt",
+            score=log["score"],
+            checks_passed=log["passed"],
+            checks_total=log["total"],
+            created_at=datetime.fromisoformat(log["submitted_at"]),
+        )
+        session.add(interaction)
+        new_count += 1
+
+    # Commit all inserts
+    await session.commit()
+
+    return new_count
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +302,6 @@ async def load_logs(
 async def sync(session: AsyncSession) -> dict:
     """Run the full ETL pipeline.
 
-    TODO: Implement this function.
     - Step 1: Fetch items from the API (keep the raw list) and load them
       into the database
     - Step 2: Determine the last synced timestamp
@@ -144,4 +313,29 @@ async def sync(session: AsyncSession) -> dict:
     - Return a dict: {"new_records": <number of new interactions>,
                       "total_records": <total interactions in DB>}
     """
-    raise NotImplementedError
+    from sqlmodel import select
+
+    from app.models.interaction import InteractionLog
+
+    # Step 1: Fetch items from the API and load them
+    items = await fetch_items()
+    await load_items(items, session)
+
+    # Step 2: Determine the last synced timestamp
+    last_interaction = await session.exec(
+        select(InteractionLog)
+        .order_by(InteractionLog.created_at.desc())
+        .limit(1)
+    )
+    last_record = last_interaction.first()
+    since = last_record.created_at if last_record else None
+
+    # Step 3: Fetch logs since that timestamp and load them
+    logs = await fetch_logs(since=since)
+    new_records = await load_logs(logs, items, session)
+
+    # Get total count of interactions in DB
+    all_interactions = await session.exec(select(InteractionLog))
+    total_records = len(all_interactions.all())
+
+    return {"new_records": new_records, "total_records": total_records}
